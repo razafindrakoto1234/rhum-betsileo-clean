@@ -156,7 +156,7 @@ export default function SelectPOSScreen() {
     }
 
     await setSelectedPOS(chosenPOS);
-    router.replace("/dashboard");
+    router.replace("/(tabs)/dashboard");
   };
 
   const handleLogout = async () => {

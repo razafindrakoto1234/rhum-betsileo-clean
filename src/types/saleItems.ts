@@ -7,7 +7,9 @@ export interface SaleItemData {
   unit?: SaleUnitType;
   subTotal: number;
   sale: string;
-  posStock: string;
+  posStock: string | null;
+
+  warehouseStock?: string | null;
 }
 
 export interface CreateSaleItemInput {
@@ -16,4 +18,5 @@ export interface CreateSaleItemInput {
   subTotal: number;
   sale: string;
   posStock: string;
+  warehouseStock?: string | null;
 }

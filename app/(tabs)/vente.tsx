@@ -35,6 +35,7 @@ import {
 import {
   calculateItemSubTotal,
   getBottlesPerCarton,
+  SalePricingMode,
   SaleUnitType,
 } from "../../src/service/saleItem/saleItemService";
 import {
@@ -42,6 +43,7 @@ import {
   createSaleService,
 } from "../../src/service/sale/saleService";
 import QuantitySaleModal, {
+  QuantitySaleConfirmPayload,
   SaleTargetItem,
 } from "../../src/components/vente/QuantitySaleModal";
 import CartSaleModal, {
@@ -175,6 +177,19 @@ export default function VenteScreen() {
     [stockMap],
   );
 
+  // Extrait uniquement les tarifs POS d'une capacité (sans price entrepôt)
+  const getPOSCapacityPricing = useCallback((cap: any) => {
+    const retailPrice =
+      cap?.retailPrice !== undefined && cap?.retailPrice !== null
+        ? Number(cap.retailPrice) || 0
+        : 0;
+    const wholesalePrice =
+      cap?.wholesalePrice !== undefined && cap?.wholesalePrice !== null
+        ? Number(cap.wholesalePrice) || 0
+        : retailPrice;
+    return { retailPrice, wholesalePrice };
+  }, []);
+
   // Filtre les produits par nom ou par capacité
   const filteredProducts = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -186,7 +201,7 @@ export default function VenteScreen() {
     );
   }, [products, searchTerm]);
 
-  // Ouvre la modale de sélection de quantité pour une capacité donnée
+  // Ouvre QuantitySaleModal avec retailPrice et wholesalePrice
   const handleOpenSellModal = (
     product: ProductData,
     cap: any,
@@ -201,33 +216,32 @@ export default function VenteScreen() {
     );
     const cartonStock = Number(stock?.carton ?? 0);
     const bottleStock = Number(stock?.bottle ?? 0);
+    const { retailPrice, wholesalePrice } = getPOSCapacityPricing(cap);
 
     setSaleTarget({
       idProduct: product.idProduct,
       productName: product.name,
       idCapacity,
       capacityLabel: cap?.capacity || "Standard",
-      unitPrice: Number(cap?.price || 0),
+      unitPrice: retailPrice,
+      retailPrice,
+      wholesalePrice,
+      pricingMode: "retail",
       cartonStock,
       bottleStock,
       bottlesPerCarton: getBottlesPerCarton(cap?.capacity, cap),
     });
   };
 
-  // Ajoute ou met à jour un article dans le panier
+  // Ajoute ou met à jour un article dans le panier avec le prix choisi dans QuantitySaleModal
   const handleConfirmQuantity = ({
     target,
     unit,
+    pricingMode,
     quantity,
     unitPrice,
     subTotal,
-  }: {
-    target: SaleTargetItem;
-    unit: SaleUnitType;
-    quantity: number;
-    unitPrice: number;
-    subTotal: number;
-  }) => {
+  }: QuantitySaleConfirmPayload) => {
     const mapped = getStock(
       target.idProduct,
       target.idCapacity,
@@ -239,7 +253,7 @@ export default function VenteScreen() {
       `${activePosId}_${target.idProduct}_${target.idCapacity}`;
     const available =
       unit === "carton" ? target.cartonStock : target.bottleStock;
-    const key = `${target.idProduct}_${target.idCapacity}_${unit}`;
+    const key = `${target.idProduct}_${target.idCapacity}_${unit}_${pricingMode}`;
 
     setCart((prev) => {
       const existing = prev.find((c) => c.key === key);
@@ -309,7 +323,7 @@ export default function VenteScreen() {
     [cart],
   );
 
-  // Valide la vente dans Firestore et rafraîchit les stocks
+  // Valide la vente POS dans Firestore et rafraîchit les stocks
   const handleValidateSale = async () => {
     if (!activePosId || cart.length === 0) return;
 
@@ -317,13 +331,21 @@ export default function VenteScreen() {
       setSubmitting(true);
       await createSaleService({
         idPOS: activePosId,
-        items: cart.map((item) => ({
-          posStock: item.posStock,
-          unit: item.unit,
-          quantity: item.quantity,
-          unitPrice: item.unitPrice,
-          bottlesPerCarton: item.bottlesPerCarton,
-        })),
+        items: cart.map((item) => {
+          const mode: SalePricingMode = item.key.endsWith("_wholesale")
+            ? "wholesale"
+            : "retail";
+          return {
+            posStock: item.posStock,
+            idProduct: item.idProduct,
+            idCapacity: item.idCapacity,
+            unit: item.unit as SaleUnitType,
+            pricingMode: mode,
+            quantity: item.quantity,
+            unitPrice: item.unitPrice,
+            bottlesPerCarton: item.bottlesPerCarton,
+          };
+        }),
       });
 
       setCart([]);
@@ -337,12 +359,12 @@ export default function VenteScreen() {
     }
   };
 
-  // Rend une carte produit unique avec ses capacités, stocks, prix et boutons "+"
+  // Rend une carte produit avec ses capacités, stocks et les 2 prix POS (Détail & Gros)
   const renderProductCard = ({ item: product }: { item: ProductData }) => {
     const caps =
       Array.isArray(product.capacities) && product.capacities.length > 0
         ? product.capacities
-        : [{ capacity: "Standard", price: 0 }];
+        : [{ capacity: "Standard", retailPrice: 0, wholesalePrice: 0 }];
 
     return (
       <View style={styles.card}>
@@ -377,7 +399,7 @@ export default function VenteScreen() {
             );
             const carton = Number(stock?.carton ?? 0);
             const bottle = Number(stock?.bottle ?? 0);
-            const price = Number(cap?.price || 0);
+            const { retailPrice, wholesalePrice } = getPOSCapacityPricing(cap);
 
             return (
               <View
@@ -391,11 +413,13 @@ export default function VenteScreen() {
                   <Text style={styles.stockText} numberOfLines={1}>
                     {bottle} bout. · {carton} crt
                   </Text>
+                  <Text style={styles.priceLine} numberOfLines={1}>
+                    Détail : Ar {retailPrice.toLocaleString("fr-FR")}
+                  </Text>
+                  <Text style={styles.priceLine} numberOfLines={1}>
+                    Gros : Ar {wholesalePrice.toLocaleString("fr-FR")}
+                  </Text>
                 </View>
-
-                <Text style={styles.priceText} numberOfLines={1}>
-                  Ar {price.toLocaleString("fr-FR")}
-                </Text>
 
                 <TouchableOpacity
                   style={styles.addIconBtn}
@@ -422,7 +446,6 @@ export default function VenteScreen() {
 
   return (
     <View style={styles.container}>
-      {/* Bandeau supérieur : titre + nom complet du point de vente à gauche, actions à droite */}
       <View style={styles.heroCard}>
         <View style={styles.topBar}>
           <View style={styles.leftColumn}>
@@ -436,7 +459,6 @@ export default function VenteScreen() {
           </View>
 
           <View style={styles.rightBar}>
-            {/* Bouton cercle (uniquement l'icône) avec info-bulle "Voir liste vente" */}
             <View style={styles.historyCircleWrapper}>
               <TouchableOpacity
                 style={styles.iconCircleBtn}
@@ -462,7 +484,6 @@ export default function VenteScreen() {
               )}
             </View>
 
-            {/* Bouton cercle panier */}
             <TouchableOpacity
               style={styles.iconCircleBtn}
               onPress={() => setIsCartOpen(true)}
@@ -575,10 +596,7 @@ const styles = StyleSheet.create({
     alignItems: "flex-start",
     gap: 10,
   },
-  leftColumn: {
-    flex: 1,
-    gap: 6,
-  },
+  leftColumn: { flex: 1, gap: 6 },
   title: { fontSize: 18, fontWeight: "800", color: "#ffffff" },
   rightBar: { flexDirection: "row", alignItems: "center", gap: 8 },
   posBadge: {
@@ -592,10 +610,7 @@ const styles = StyleSheet.create({
     borderRadius: 999,
   },
   posText: { fontSize: 11, fontWeight: "700", color: "#eff6ff" },
-  historyCircleWrapper: {
-    position: "relative",
-    alignItems: "center",
-  },
+  historyCircleWrapper: { position: "relative", alignItems: "center" },
   iconCircleBtn: {
     width: 40,
     height: 40,
@@ -619,11 +634,7 @@ const styles = StyleSheet.create({
     zIndex: 30,
     elevation: 6,
   },
-  tooltipText: {
-    fontSize: 11,
-    fontWeight: "700",
-    color: "#ffffff",
-  },
+  tooltipText: { fontSize: 11, fontWeight: "700", color: "#ffffff" },
   badge: {
     position: "absolute",
     top: -4,
@@ -643,16 +654,11 @@ const styles = StyleSheet.create({
     backgroundColor: "#eff6ff",
     borderRadius: 16,
     paddingHorizontal: 12,
+    gap: 8,
   },
-  searchInput: {
-    flex: 1,
-    paddingVertical: 9,
-    paddingHorizontal: 8,
-    fontSize: 13,
-    color: "#0f172a",
-  },
-  list: { padding: 16, paddingBottom: 170, gap: 12 },
-  gridRow: { gap: 12, alignItems: "flex-start" },
+  searchInput: { flex: 1, paddingVertical: 10, fontSize: 13, color: "#0f172a" },
+  list: { padding: 16, paddingBottom: 96, gap: 12 },
+  gridRow: { gap: 12 },
   card: {
     flex: 1,
     backgroundColor: "#ffffff",
@@ -663,90 +669,56 @@ const styles = StyleSheet.create({
   },
   imageWrapper: {
     position: "relative",
-    width: "100%",
-    height: 112,
+    height: 105,
     backgroundColor: "#f1f5f9",
   },
-  cardImage: {
-    width: "100%",
-    height: "100%",
-  },
-  placeholderImage: {
-    width: "100%",
-    height: "100%",
-    justifyContent: "center",
-    alignItems: "center",
-  },
+  cardImage: { width: "100%", height: "100%" },
+  placeholderImage: { flex: 1, justifyContent: "center", alignItems: "center" },
   nameBadge: {
     position: "absolute",
-    top: 8,
-    left: 8,
-    maxWidth: "85%",
-    backgroundColor: "#1d4ed8",
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 999,
+    bottom: 6,
+    left: 6,
+    right: 6,
+    backgroundColor: "rgba(15, 23, 42, 0.78)",
+    borderRadius: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
   },
-  nameBadgeText: {
-    fontSize: 10,
-    fontWeight: "800",
-    color: "#ffffff",
-    letterSpacing: 0.3,
-  },
-  capacitiesContainer: {
-    padding: 8,
-    gap: 6,
-  },
+  nameBadgeText: { fontSize: 11, fontWeight: "700", color: "#ffffff" },
+  capacitiesContainer: { padding: 8 },
   capRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 6,
+    paddingVertical: 6,
   },
-  capRowBorder: {
-    borderTopWidth: 1,
-    borderTopColor: "#f1f5f9",
-    paddingTop: 6,
-  },
-  capLeft: {
-    flex: 1,
-    gap: 1,
-  },
-  capacityText: {
-    fontSize: 12,
-    fontWeight: "800",
-    color: "#0f172a",
-  },
-  stockText: {
-    fontSize: 10,
-    color: "#64748b",
-  },
-  priceText: {
-    fontSize: 11,
-    fontWeight: "800",
-    color: "#1d4ed8",
-  },
+  capRowBorder: { borderTopWidth: 1, borderTopColor: "#f1f5f9" },
+  capLeft: { flex: 1, minWidth: 0, gap: 1 },
+  capacityText: { fontSize: 12, fontWeight: "700", color: "#0f172a" },
+  stockText: { fontSize: 10, color: "#64748b" },
+  priceLine: { fontSize: 10, fontWeight: "700", color: "#1d4ed8" },
   addIconBtn: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
+    width: 26,
+    height: 26,
+    borderRadius: 8,
     backgroundColor: "#1d4ed8",
     justifyContent: "center",
     alignItems: "center",
   },
   floatingCart: {
     position: "absolute",
-    bottom: 104,
     left: 16,
     right: 16,
-    backgroundColor: "#1e293b",
-    borderRadius: 20,
-    paddingVertical: 13,
-    paddingHorizontal: 16,
+    bottom: 18,
+    backgroundColor: "#0f172a",
+    borderRadius: 18,
+    paddingHorizontal: 18,
+    paddingVertical: 14,
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
   },
-  floatingText: { fontSize: 13, fontWeight: "800", color: "#ffffff" },
-  floatingAction: { fontSize: 12, fontWeight: "700", color: "#93c5fd" },
+  floatingText: { color: "#ffffff", fontSize: 13, fontWeight: "700" },
+  floatingAction: { color: "#38bdf8", fontSize: 13, fontWeight: "800" },
 });

@@ -9,6 +9,7 @@ import {
 } from "react-native";
 import { X, Minus, Plus, ShoppingCart } from "lucide-react-native";
 import {
+  SalePricingMode,
   SaleUnitType,
   calculateItemSubTotal,
 } from "../../service/saleItem/saleItemService";
@@ -19,38 +20,46 @@ export interface SaleTargetItem {
   productName: string;
   idCapacity: string;
   capacityLabel: string;
-  unitPrice: number; // Prix d'une bouteille
+  unitPrice: number; // Repli de secours (prix bouteille)
+  retailPrice: number; // Prix détail POS (bouteille)
+  wholesalePrice: number; // Prix gros POS (bouteille)
+  pricingMode?: SalePricingMode; // Mode tarifaire initial ("retail" par défaut)
   cartonStock: number;
   bottleStock: number;
-  bottlesPerCarton: number; // Ex: 9 pour 75Cl, 30 pour 25Cl
+  bottlesPerCarton: number; // Ex: 9 pour 75CL, 30 pour 25CL
+}
+
+export interface QuantitySaleConfirmPayload {
+  target: SaleTargetItem;
+  unit: SaleUnitType;
+  pricingMode: SalePricingMode;
+  quantity: number;
+  unitPrice: number;
+  subTotal: number;
 }
 
 interface QuantitySaleModalProps {
   visible: boolean;
   target: SaleTargetItem | null;
   onClose: () => void;
-  onConfirm: (payload: {
-    target: SaleTargetItem;
-    unit: SaleUnitType;
-    quantity: number;
-    unitPrice: number;
-    subTotal: number;
-  }) => void;
+  onConfirm: (payload: QuantitySaleConfirmPayload) => void;
 }
 
-// Modale permettant de choisir l'unité (Bouteille ou Carton) et la quantité
+// Modale permettant de choisir le tarif POS (Détail/Gros), l'unité (Bouteille/Carton) et la quantité
 export default function QuantitySaleModal({
   visible,
   target,
   onClose,
   onConfirm,
 }: QuantitySaleModalProps) {
+  const [pricingMode, setPricingMode] = useState<SalePricingMode>("retail");
   const [selectedUnit, setSelectedUnit] = useState<SaleUnitType>("bottle");
   const [quantityText, setQuantityText] = useState("1");
 
-  // Réinitialise l'unité par défaut et la quantité à 1 à l'ouverture
+  // Réinitialise le tarif, l'unité et la quantité à chaque ouverture de modale
   useEffect(() => {
     if (!target) return;
+    setPricingMode(target.pricingMode || "retail");
     setSelectedUnit(target.bottleStock > 0 ? "bottle" : "carton");
     setQuantityText("1");
   }, [target]);
@@ -61,14 +70,28 @@ export default function QuantitySaleModal({
     return selectedUnit === "carton" ? target.cartonStock : target.bottleStock;
   }, [target, selectedUnit]);
 
-  // Prix unitaire réel : prix bouteille ou (prix bouteille * nb bouteilles par carton)
+  // Prix bouteille POS selon le choix Détail (retailPrice) ou Gros (wholesalePrice)
+  const selectedBottlePrice = useMemo(() => {
+    if (!target) return 0;
+    const retail = Number(target.retailPrice ?? target.unitPrice ?? 0) || 0;
+    const wholesale =
+      target.wholesalePrice !== undefined && target.wholesalePrice !== null
+        ? Number(target.wholesalePrice) || 0
+        : retail;
+    return pricingMode === "wholesale" ? wholesale : retail;
+  }, [target, pricingMode]);
+
+  // Prix unitaire réel : bouteille ou carton (prix bouteille * nb bouteilles par carton)
   const effectiveUnitPrice = useMemo(() => {
     if (!target) return 0;
-    if (selectedUnit === "carton") {
-      return target.unitPrice * (target.bottlesPerCarton || 12);
-    }
-    return target.unitPrice;
-  }, [target, selectedUnit]);
+    const perCarton =
+      Number(target.bottlesPerCarton) > 0
+        ? Number(target.bottlesPerCarton)
+        : 12;
+    return selectedUnit === "carton"
+      ? selectedBottlePrice * perCarton
+      : selectedBottlePrice;
+  }, [target, selectedUnit, selectedBottlePrice]);
 
   // Quantité saisie (sans plafond max)
   const quantity = useMemo(() => {
@@ -76,18 +99,23 @@ export default function QuantitySaleModal({
     return Number.isNaN(parsed) || parsed < 0 ? 0 : parsed;
   }, [quantityText]);
 
-  // Sous-total calculé avec le prix unitaire de l'unité choisie
+  // Sous-total calculé à partir du prix choisi
   const subTotal = useMemo(() => {
     return calculateItemSubTotal(quantity, effectiveUnitPrice);
   }, [quantity, effectiveUnitPrice]);
 
-  // Confirme l'ajout au panier
+  // Confirme l'ajout au panier avec le tarif et le prix choisis
   const handleSubmit = () => {
     if (!target || quantity <= 0) return;
 
     onConfirm({
-      target,
+      target: {
+        ...target,
+        pricingMode,
+        unitPrice: selectedBottlePrice,
+      },
       unit: selectedUnit,
+      pricingMode,
       quantity,
       unitPrice: effectiveUnitPrice,
       subTotal,
@@ -115,15 +143,58 @@ export default function QuantitySaleModal({
               <View style={styles.infoBox}>
                 <Text style={styles.productName}>{target.productName}</Text>
                 <Text style={styles.subInfo}>
-                  Capacité : {target.capacityLabel} · Prix unitaire : Ar{" "}
+                  Capacité : {target.capacityLabel} ·{" "}
+                  {pricingMode === "wholesale" ? "Gros" : "Détail"} : Ar{" "}
                   {effectiveUnitPrice.toLocaleString("fr-FR")}
                 </Text>
                 {selectedUnit === "carton" && (
                   <Text style={styles.cartonHint}>
-                    1 carton = {target.bottlesPerCarton} bouteilles (Ar{" "}
-                    {target.unitPrice.toLocaleString("fr-FR")} / bout.)
+                    1 carton = {target.bottlesPerCarton || 12} bouteilles (Ar{" "}
+                    {selectedBottlePrice.toLocaleString("fr-FR")} / bout.)
                   </Text>
                 )}
+              </View>
+
+              {/* Sélecteur de tarif POS : Détail (retailPrice) ou Gros (wholesalePrice) */}
+              <View style={styles.unitRow}>
+                <TouchableOpacity
+                  style={[
+                    styles.unitBtn,
+                    pricingMode === "retail" && styles.unitBtnActive,
+                  ]}
+                  onPress={() => setPricingMode("retail")}
+                >
+                  <Text
+                    style={[
+                      styles.unitText,
+                      pricingMode === "retail" && styles.unitTextActive,
+                    ]}
+                  >
+                    Détail (
+                    {Number(target.retailPrice ?? 0).toLocaleString("fr-FR")})
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.unitBtn,
+                    pricingMode === "wholesale" && styles.unitBtnActive,
+                  ]}
+                  onPress={() => setPricingMode("wholesale")}
+                >
+                  <Text
+                    style={[
+                      styles.unitText,
+                      pricingMode === "wholesale" && styles.unitTextActive,
+                    ]}
+                  >
+                    Gros (
+                    {Number(
+                      target.wholesalePrice ?? target.retailPrice ?? 0,
+                    ).toLocaleString("fr-FR")}
+                    )
+                  </Text>
+                </TouchableOpacity>
               </View>
 
               {/* Sélecteur d'unité : Bouteille ou Carton */}

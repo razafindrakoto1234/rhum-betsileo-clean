@@ -12,17 +12,28 @@ import { db } from "../../config/firebase";
 import {
   calculateItemSubTotal,
   createSaleItemsInTransaction,
+  normalizePricingMode,
+  resolvePOSUnitPrice,
   SaleItemLineInput,
+  SalePricingMode,
 } from "../saleItem/saleItemService";
 import { triggerLowStockNotificationService } from "../notification/lowStockNotificationService";
 import { CreateSaleInput, SaleData } from "../../types/sales";
 import { SaleItemData } from "../../types/saleItems";
 
-// Payload complet pour créer une vente contenant un ou plusieurs articles
+// Payload complet pour créer une vente POS
 export interface CreateMultiProductSaleInput {
   idPOS: string;
+  pricingMode?: SalePricingMode; // Tarif POS par défaut ("retail" ou "wholesale")
   items: SaleItemLineInput[];
 }
+
+// Ligne enrichie avec son prix unitaire POS et son sous-total
+type SaleItemComputedLine = SaleItemLineInput & {
+  pricingMode: SalePricingMode;
+  unitPrice: number;
+  subTotal: number;
+};
 
 // Résultat retourné après validation de la vente
 export interface CreateSaleResult {
@@ -34,19 +45,16 @@ const SALES_COLLECTION = "Sales";
 const POS_STOCK_COLLECTION = "POSStocks";
 
 // Calcule le montant total de la vente à partir des sous-totaux de chaque ligne
-export function calculateSaleTotal(lines: { subTotal: number }[]): number {
+export function calculateSaleTotal(lines: { subTotal?: number }[]): number {
   return lines.reduce((sum, line) => sum + (Number(line.subTotal) || 0), 0);
 }
 
-// Fonction principale : crée la vente (Sales), ses lignes (SaleItems)
-// et met à jour les stocks (POSStocks) de manière atomique via runTransaction,
-// puis déclenche automatiquement un rappel de stock faible si totalBottles < 50
+// Crée la vente POS (Sales), ses lignes (SaleItems) et met à jour les stocks (POSStocks)
 export async function createSaleService(
   input: CreateMultiProductSaleInput,
 ): Promise<CreateSaleResult> {
-  const { idPOS, items } = input;
+  const { idPOS, items, pricingMode = "retail" } = input;
 
-  // 1. Contrôles de base avant d'ouvrir la transaction
   if (!idPOS || !idPOS.trim()) {
     throw new Error("Aucun point de vente sélectionné (idPOS manquant).");
   }
@@ -62,12 +70,9 @@ export async function createSaleService(
     if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
       throw new Error("La quantité d'un article doit être supérieure à 0.");
     }
-    if (!Number.isFinite(item.unitPrice) || item.unitPrice < 0) {
-      throw new Error("Le prix unitaire d'un article est invalide.");
-    }
   }
 
-  // 2. Regroupe les quantités à déduire par posStock
+  // Regroupe les quantités à déduire par posStock et calcule chaque ligne selon son tarif POS
   const stockDeductions = new Map<
     string,
     {
@@ -78,12 +83,29 @@ export async function createSaleService(
     }
   >();
 
-  const linesWithSubTotal = items.map((item) => {
+  const linesWithSubTotal: SaleItemComputedLine[] = items.map((item) => {
     const qty = Number(item.quantity);
-    const unitPrice = Number(item.unitPrice);
-    const subTotal = calculateItemSubTotal(qty, unitPrice);
     const perCarton =
       Number(item.bottlesPerCarton) > 0 ? Number(item.bottlesPerCarton) : 12;
+    const itemPricingMode = normalizePricingMode(
+      item.pricingMode ?? pricingMode,
+    );
+
+    const unitPrice =
+      item.unitPrice !== undefined &&
+      item.unitPrice !== null &&
+      Number.isFinite(Number(item.unitPrice)) &&
+      Number(item.unitPrice) >= 0
+        ? Number(item.unitPrice)
+        : resolvePOSUnitPrice({
+            unit: item.unit,
+            pricingMode: itemPricingMode,
+            retailPrice: item.retailPrice,
+            wholesalePrice: item.wholesalePrice,
+            bottlesPerCarton: perCarton,
+          });
+
+    const subTotal = calculateItemSubTotal(qty, unitPrice);
 
     const current = stockDeductions.get(item.posStock) || {
       cartonsToDeduct: 0,
@@ -106,16 +128,15 @@ export async function createSaleService(
 
     return {
       ...item,
+      pricingMode: itemPricingMode,
       quantity: qty,
       unitPrice,
       subTotal,
     };
   });
 
-  // 3. Calcul du total global de la vente
   const totalAmount = calculateSaleTotal(linesWithSubTotal);
 
-  // 4. Exécution atomique dans Firestore
   const result = await runTransaction(db, async (transaction) => {
     const stockUpdates: {
       ref: ReturnType<typeof doc>;
@@ -127,7 +148,6 @@ export async function createSaleService(
       nextTotalBottles: number;
     }[] = [];
 
-    // Lecture et calcul des nouveaux niveaux de stock pour chaque POSStock impliqué
     for (const [posStockId, deduction] of stockDeductions.entries()) {
       const stockRef = doc(db, POS_STOCK_COLLECTION, posStockId);
       const stockSnap = await transaction.get(stockRef);
@@ -146,7 +166,6 @@ export async function createSaleService(
           ? Number(data.totalBottles)
           : currentCarton * perCarton + currentBottle;
 
-      // Vérifie d'abord la disponibilité pour les ventes directes en carton
       if (deduction.cartonsToDeduct > currentCarton) {
         throw new Error(
           `Stock cartons insuffisant (${currentCarton} disponible, ${deduction.cartonsToDeduct} demandé).`,
@@ -156,8 +175,6 @@ export async function createSaleService(
       let remainingCartons = currentCarton - deduction.cartonsToDeduct;
       let availableLooseBottles = currentBottle;
 
-      // Déconditionnement automatique : ouvre le nombre de cartons requis
-      // si les bouteilles libres ne suffisent pas
       if (deduction.bottlesToDeduct > availableLooseBottles) {
         const missingBottles =
           deduction.bottlesToDeduct - availableLooseBottles;
@@ -193,7 +210,6 @@ export async function createSaleService(
       });
     }
 
-    // Mise à jour des documents POSStocks
     for (const upd of stockUpdates) {
       transaction.update(upd.ref, {
         cartonQuantity: upd.nextCarton,
@@ -203,23 +219,23 @@ export async function createSaleService(
       });
     }
 
-    // Création du document principal dans "Sales"
     const saleDocRef = doc(collection(db, SALES_COLLECTION));
     const saleId = saleDocRef.id;
 
     const saleFirestoreDoc: CreateSaleInput & {
       idSale: string;
+      pricingMode: SalePricingMode;
       createdAt: ReturnType<typeof serverTimestamp>;
     } = {
       idSale: saleId,
       idPOS,
       totalAmount,
+      pricingMode: normalizePricingMode(pricingMode),
       createdAt: serverTimestamp(),
     };
 
     transaction.set(saleDocRef, saleFirestoreDoc);
 
-    // Création des lignes associées dans "SaleItems" via saleItemService
     const createdItems = createSaleItemsInTransaction(
       transaction,
       saleId,
@@ -242,8 +258,6 @@ export async function createSaleService(
     };
   });
 
-  // 5. Déclenchement automatique du rappel de stock faible (totalBottles < 50)
-  // après validation de la transaction pour chaque stock POS mis à jour
   for (const stockInfo of result.updatedStocks) {
     try {
       await triggerLowStockNotificationService({

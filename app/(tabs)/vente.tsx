@@ -18,6 +18,7 @@ import {
   Alert,
   Animated,
 } from "react-native";
+import { useRouter } from "expo-router";
 import {
   Search,
   Store,
@@ -25,9 +26,12 @@ import {
   Image as ImageIcon,
   Plus,
   ReceiptText,
+  Wallet,
 } from "lucide-react-native";
 import { usePOS } from "../../src/context/POSContext";
 import { ProductData } from "../../src/types/product";
+import { ClientData } from "../../src/types/client";
+import { getClientsService } from "../../src/service/client/getClientsService";
 import {
   getPOSStockServiceOverview,
   POSStockItemMap,
@@ -52,31 +56,37 @@ import CartSaleModal, {
 import SalesHistoryModal from "../../src/components/vente/SalesHistoryModal";
 
 export default function VenteScreen() {
-  // Récupère le point de vente actif et son état de chargement
+  const router = useRouter();
   const { selectedPOS, isPOSLoading } = usePOS();
   const activePosId = selectedPOS?.idPOS || "";
   const activePosName = selectedPOS?.name || "";
 
-  // États principaux : produits, stocks, recherche, chargement et erreurs
   const [products, setProducts] = useState<ProductData[]>([]);
   const [stockMap, setStockMap] = useState<Record<string, POSStockItemMap>>({});
+  const [clients, setClients] = useState<ClientData[]>([]);
+  const [loadingClients, setLoadingClients] = useState(false);
+  const [selectedClient, setSelectedClient] = useState<ClientData | null>(null);
+  const [paidAmountText, setPaidAmountText] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // États du panier, de l'info-bulle ("Voir liste vente") et des modales
   const [saleTarget, setSaleTarget] = useState<SaleTargetItem | null>(null);
   const [cart, setCart] = useState<CartSaleLine[]>([]);
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [showHistoryTooltip, setShowHistoryTooltip] = useState(false);
+  const [showDebtTooltip, setShowDebtTooltip] = useState(false);
 
   const tooltipTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const debtTooltipTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
   const tooltipOpacity = useRef(new Animated.Value(0)).current;
+  const debtTooltipOpacity = useRef(new Animated.Value(0)).current;
 
-  // Affiche brièvement la bulle "Voir liste vente" sous le bouton circulaire
   const triggerHistoryTooltip = useCallback(() => {
     setShowHistoryTooltip(true);
     Animated.timing(tooltipOpacity, {
@@ -97,15 +107,70 @@ export default function VenteScreen() {
     }, 1800);
   }, [tooltipOpacity]);
 
+  const triggerDebtTooltip = useCallback(() => {
+    setShowDebtTooltip(true);
+    Animated.timing(debtTooltipOpacity, {
+      toValue: 1,
+      duration: 150,
+      useNativeDriver: true,
+    }).start();
+
+    if (debtTooltipTimeoutRef.current) {
+      clearTimeout(debtTooltipTimeoutRef.current);
+    }
+    debtTooltipTimeoutRef.current = setTimeout(() => {
+      Animated.timing(debtTooltipOpacity, {
+        toValue: 0,
+        duration: 200,
+        useNativeDriver: true,
+      }).start(() => setShowDebtTooltip(false));
+    }, 1800);
+  }, [debtTooltipOpacity]);
+
   useEffect(() => {
     return () => {
       if (tooltipTimeoutRef.current) {
         clearTimeout(tooltipTimeoutRef.current);
       }
+      if (debtTooltipTimeoutRef.current) {
+        clearTimeout(debtTooltipTimeoutRef.current);
+      }
     };
   }, []);
 
-  // Charge les produits et les stocks associés au point de vente sélectionné
+  const handleOpenDebtSalesPage = useCallback(() => {
+    triggerDebtTooltip();
+    if (!activePosId) {
+      Alert.alert("Info", "Aucun point de vente sélectionné.");
+      return;
+    }
+
+    router.push({
+      pathname: "/debt-sales" as any,
+      params: {
+        idPOS: activePosId,
+        posName: activePosName,
+      },
+    });
+  }, [activePosId, activePosName, router, triggerDebtTooltip]);
+
+  const loadClients = useCallback(async () => {
+    setLoadingClients(true);
+    try {
+      const list = await getClientsService();
+      setClients(list);
+    } catch (err) {
+      console.error("Erreur chargement clients :", err);
+      setClients([]);
+    } finally {
+      setLoadingClients(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadClients();
+  }, [loadClients]);
+
   const loadData = useCallback(
     async (isRefresh = false) => {
       if (isPOSLoading) return;
@@ -141,11 +206,9 @@ export default function VenteScreen() {
     loadData(false);
   }, [loadData]);
 
-  // Résout l'identifiant d'une capacité avec repli sur l'index cap-X
   const resolveCapacityId = (cap: any, capIndex = 0): string =>
     cap?.idCapacity || cap?.id || `cap-${capIndex}`;
 
-  // Retrouve le stock correspondant à un produit et une capacité
   const getStock = useCallback(
     (
       idProduct: string,
@@ -177,7 +240,6 @@ export default function VenteScreen() {
     [stockMap],
   );
 
-  // Extrait uniquement les tarifs POS d'une capacité (sans price entrepôt)
   const getPOSCapacityPricing = useCallback((cap: any) => {
     const retailPrice =
       cap?.retailPrice !== undefined && cap?.retailPrice !== null
@@ -190,7 +252,6 @@ export default function VenteScreen() {
     return { retailPrice, wholesalePrice };
   }, []);
 
-  // Filtre les produits par nom ou par capacité
   const filteredProducts = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     if (!q) return products;
@@ -201,7 +262,6 @@ export default function VenteScreen() {
     );
   }, [products, searchTerm]);
 
-  // Ouvre QuantitySaleModal avec retailPrice et wholesalePrice
   const handleOpenSellModal = (
     product: ProductData,
     cap: any,
@@ -233,7 +293,6 @@ export default function VenteScreen() {
     });
   };
 
-  // Ajoute ou met à jour un article dans le panier avec le prix choisi dans QuantitySaleModal
   const handleConfirmQuantity = ({
     target,
     unit,
@@ -293,7 +352,6 @@ export default function VenteScreen() {
     setSaleTarget(null);
   };
 
-  // Modifie la quantité d'une ligne du panier
   const handleChangeCartQuantity = (key: string, delta: number) => {
     setCart(
       (prev) =>
@@ -312,7 +370,6 @@ export default function VenteScreen() {
     );
   };
 
-  // Supprime une ligne du panier
   const handleRemoveCartItem = (key: string) => {
     setCart((prev) => prev.filter((item) => item.key !== key));
   };
@@ -323,32 +380,57 @@ export default function VenteScreen() {
     [cart],
   );
 
-  // Valide la vente POS dans Firestore et rafraîchit les stocks
   const handleValidateSale = async () => {
     if (!activePosId || cart.length === 0) return;
 
+    const saleItems = cart.map((item) => {
+      const mode: SalePricingMode = item.key.endsWith("_wholesale")
+        ? "wholesale"
+        : "retail";
+      return {
+        posStock: item.posStock,
+        idProduct: item.idProduct,
+        idCapacity: item.idCapacity,
+        unit: item.unit as SaleUnitType,
+        pricingMode: mode,
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        bottlesPerCarton: item.bottlesPerCarton,
+      };
+    });
+
     try {
       setSubmitting(true);
+
+      const cleanedPaid = String(paidAmountText ?? "").replace(/[^\d]/g, "");
+      const paidAmount = selectedClient
+        ? cleanedPaid === ""
+          ? totalAmount
+          : Math.min(totalAmount, Math.max(0, Number(cleanedPaid)))
+        : totalAmount;
+      const remainingAmount = selectedClient
+        ? Math.max(0, totalAmount - paidAmount)
+        : 0;
+      const paymentStatus = !selectedClient
+        ? "PAID"
+        : remainingAmount === 0
+          ? "PAID"
+          : paidAmount > 0
+            ? "PARTIAL"
+            : "UNPAID";
+
       await createSaleService({
         idPOS: activePosId,
-        items: cart.map((item) => {
-          const mode: SalePricingMode = item.key.endsWith("_wholesale")
-            ? "wholesale"
-            : "retail";
-          return {
-            posStock: item.posStock,
-            idProduct: item.idProduct,
-            idCapacity: item.idCapacity,
-            unit: item.unit as SaleUnitType,
-            pricingMode: mode,
-            quantity: item.quantity,
-            unitPrice: item.unitPrice,
-            bottlesPerCarton: item.bottlesPerCarton,
-          };
-        }),
-      });
+        idClient: selectedClient ? selectedClient.idClient : null,
+        paidAmount,
+        remainingAmount,
+        paymentStatus,
+        items: saleItems,
+      } as any);
 
       setCart([]);
+      setSelectedClient(null);
+      setPaidAmountText("");
       setIsCartOpen(false);
       await loadData(true);
       Alert.alert("Succès", "La vente a bien été enregistrée.");
@@ -359,7 +441,6 @@ export default function VenteScreen() {
     }
   };
 
-  // Rend une carte produit avec ses capacités, stocks et les 2 prix POS (Détail & Gros)
   const renderProductCard = ({ item: product }: { item: ProductData }) => {
     const caps =
       Array.isArray(product.capacities) && product.capacities.length > 0
@@ -462,6 +543,31 @@ export default function VenteScreen() {
             <View style={styles.historyCircleWrapper}>
               <TouchableOpacity
                 style={styles.iconCircleBtn}
+                onPress={handleOpenDebtSalesPage}
+                onLongPress={triggerDebtTooltip}
+                activeOpacity={0.85}
+              >
+                <Wallet size={19} color="#ffffff" />
+              </TouchableOpacity>
+
+              {showDebtTooltip && (
+                <Animated.View
+                  style={[
+                    styles.tooltipBubble,
+                    { opacity: debtTooltipOpacity },
+                  ]}
+                  pointerEvents="none"
+                >
+                  <Text style={styles.tooltipText} numberOfLines={1}>
+                    Ventes à crédit
+                  </Text>
+                </Animated.View>
+              )}
+            </View>
+
+            <View style={styles.historyCircleWrapper}>
+              <TouchableOpacity
+                style={styles.iconCircleBtn}
                 onPress={() => {
                   triggerHistoryTooltip();
                   setIsHistoryOpen(true);
@@ -486,7 +592,10 @@ export default function VenteScreen() {
 
             <TouchableOpacity
               style={styles.iconCircleBtn}
-              onPress={() => setIsCartOpen(true)}
+              onPress={() => {
+                loadClients();
+                setIsCartOpen(true);
+              }}
             >
               <ShoppingCart size={19} color="#ffffff" />
               {cart.length > 0 && (
@@ -525,7 +634,10 @@ export default function VenteScreen() {
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
-              onRefresh={() => loadData(true)}
+              onRefresh={() => {
+                loadClients();
+                loadData(true);
+              }}
               colors={["#1d4ed8"]}
             />
           }
@@ -535,7 +647,10 @@ export default function VenteScreen() {
       {cart.length > 0 && (
         <TouchableOpacity
           style={styles.floatingCart}
-          onPress={() => setIsCartOpen(true)}
+          onPress={() => {
+            loadClients();
+            setIsCartOpen(true);
+          }}
         >
           <Text style={styles.floatingText}>
             Panier ({totalQuantity}) · Ar {totalAmount.toLocaleString("fr-FR")}
@@ -556,7 +671,17 @@ export default function VenteScreen() {
         items={cart}
         totalAmount={totalAmount}
         submitting={submitting}
-        onClose={() => setIsCartOpen(false)}
+        clients={clients}
+        loadingClients={loadingClients}
+        selectedClient={selectedClient}
+        paidAmountText={paidAmountText}
+        onSelectClient={setSelectedClient}
+        onChangePaidAmountText={setPaidAmountText}
+        onClose={() => {
+          setIsCartOpen(false);
+          setSelectedClient(null);
+          setPaidAmountText("");
+        }}
         onChangeQuantity={handleChangeCartQuantity}
         onRemoveItem={handleRemoveCartItem}
         onValidateSale={handleValidateSale}

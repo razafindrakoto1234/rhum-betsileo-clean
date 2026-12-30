@@ -15,8 +15,10 @@ import {
 import { X, Share2 } from "lucide-react-native";
 import { SaleData } from "../../types/sales";
 import { SaleItemData } from "../../types/saleItems";
+import { ClientData } from "../../types/client";
 import { shareInvoiceAsImageService } from "../../service/sale/shareInvoiceService";
 import { getSaleInvoiceService } from "../../service/sale/SaleInvoiceService";
+import { getClientByIdService } from "../../service/client/getClientsByIdService";
 
 // Ratio officiel d'une feuille A4 portrait (210 mm x 297 mm)
 const A4_ASPECT_RATIO = 210 / 297;
@@ -34,6 +36,8 @@ export interface SaleInvoiceModalProps {
 
 /**
  * Modale d'affichage et de partage de la facture au format A4 en image PNG :
+ * - Si sale.idClient existe, affiche nom, adresse et contact du client
+ * - Sinon, conserve l'affichage d'origine
  * - Le total général suit directement les lignes du tableau
  */
 export default function SaleInvoiceModal({
@@ -50,14 +54,63 @@ export default function SaleInvoiceModal({
   // Référence vers la feuille A4 à capturer en image
   const invoiceSheetRef = useRef<View | null>(null);
 
-  // États de partage en cours et de repli en cas d'erreur de chargement du logo
+  // États de partage en cours, repli logo et client récupéré par idClient
   const [isSharing, setIsSharing] = useState(false);
   const [imageError, setImageError] = useState(false);
+  const [client, setClient] = useState<ClientData | null>(null);
 
   // Réinitialise l'erreur d'image à chaque ouverture ou changement de vente/logo
   useEffect(() => {
     setImageError(false);
   }, [logoSource, sale, visible]);
+
+  // Récupère les infos du client uniquement si sale.idClient existe
+  useEffect(() => {
+    let active = true;
+
+    const loadClient = async () => {
+      const saleRecord = sale as Record<string, any> | null;
+      const idClient = String(saleRecord?.idClient ?? "").trim();
+
+      console.log("[SaleInvoiceModal] loadClient start", {
+        visible,
+        idSale: saleRecord?.idSale ?? null,
+        idClient: idClient || null,
+        hasSale: Boolean(sale),
+      });
+
+      if (!visible || !sale) {
+        if (active) setClient(null);
+        return;
+      }
+
+      if (!idClient) {
+        console.log("[SaleInvoiceModal] aucun idClient sur sale");
+        if (active) setClient(null);
+        return;
+      }
+
+      try {
+        const fetched = await getClientByIdService(idClient);
+        console.log("[SaleInvoiceModal] client récupéré", {
+          idClient,
+          fetched,
+        });
+        if (active) setClient(fetched);
+      } catch (err) {
+        console.error("[SaleInvoiceModal] erreur getClientByIdService", {
+          idClient,
+          err,
+        });
+        if (active) setClient(null);
+      }
+    };
+
+    loadClient();
+    return () => {
+      active = false;
+    };
+  }, [visible, sale]);
 
   // Calcule la largeur de la feuille A4 pour qu'elle tienne dans l'écran en gardant le ratio
   const a4SheetWidth = useMemo(() => {
@@ -77,6 +130,32 @@ export default function SaleInvoiceModal({
       resolveItemLabel,
     });
   }, [sale, items, posName, resolveItemLabel]);
+
+  const clientName = client?.name?.trim() || "";
+  const clientAddress = client?.address?.trim() || "";
+  const clientContact = client?.phone?.trim() || client?.email?.trim() || "";
+  const hasClientDetails = Boolean(
+    clientName || clientAddress || clientContact,
+  );
+
+  useEffect(() => {
+    if (!visible) return;
+    console.log("[SaleInvoiceModal] affichage client", {
+      hasClientDetails,
+      clientName,
+      clientAddress,
+      clientContact,
+      phone: client?.phone ?? null,
+      email: client?.email ?? null,
+    });
+  }, [
+    visible,
+    hasClientDetails,
+    clientName,
+    clientAddress,
+    clientContact,
+    client,
+  ]);
 
   // Capture la facture en image PNG et ouvre le partage natif
   const handleShareAsImage = async () => {
@@ -126,7 +205,7 @@ export default function SaleInvoiceModal({
               },
             ]}
           >
-            {/* Partie haute : fermeture + titre/logo + vendeur/date + tableau avec son total */}
+            {/* Partie haute : fermeture + titre/logo + vendeur/date (+ client si existant) + tableau */}
             <View style={styles.contentGroup}>
               {/* Bouton de fermeture masqué pendant la capture image */}
               {!isSharing && (
@@ -169,6 +248,22 @@ export default function SaleInvoiceModal({
                   <Text style={styles.metaSub}>{invoiceData.timeLabel}</Text>
                 </View>
               </View>
+
+              {/* Client affiché uniquement si idClient existe et a des infos */}
+              {hasClientDetails ? (
+                <View style={styles.clientRow}>
+                  <Text style={styles.metaLabel}>Client</Text>
+                  {clientName ? (
+                    <Text style={styles.metaValue}>{clientName}</Text>
+                  ) : null}
+                  {clientAddress ? (
+                    <Text style={styles.metaSub}>{clientAddress}</Text>
+                  ) : null}
+                  {clientContact ? (
+                    <Text style={styles.metaSub}>{clientContact}</Text>
+                  ) : null}
+                </View>
+              ) : null}
 
               {/* Bloc complet du tableau : en-tête + lignes + ligne Total collée au tableau */}
               <View style={styles.tableWrapper}>
@@ -306,6 +401,10 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 10,
     paddingBottom: 4,
+  },
+  clientRow: {
+    paddingBottom: 4,
+    gap: 1,
   },
   metaLabel: {
     fontSize: 10,

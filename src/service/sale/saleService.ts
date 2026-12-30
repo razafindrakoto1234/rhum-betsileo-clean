@@ -18,12 +18,14 @@ import {
   SalePricingMode,
 } from "../saleItem/saleItemService";
 import { triggerLowStockNotificationService } from "../notification/lowStockNotificationService";
-import { CreateSaleInput, SaleData } from "../../types/sales";
+import { SaleData } from "../../types/sales";
 import { SaleItemData } from "../../types/saleItems";
 
-// Payload complet pour créer une vente POS
+// Payload complet pour créer une vente POS (avec client et paiement/dette optionnels)
 export interface CreateMultiProductSaleInput {
   idPOS: string;
+  idClient?: string | null;
+  paidAmount?: number | null;
   pricingMode?: SalePricingMode; // Tarif POS par défaut ("retail" ou "wholesale")
   items: SaleItemLineInput[];
 }
@@ -53,7 +55,13 @@ export function calculateSaleTotal(lines: { subTotal?: number }[]): number {
 export async function createSaleService(
   input: CreateMultiProductSaleInput,
 ): Promise<CreateSaleResult> {
-  const { idPOS, items, pricingMode = "retail" } = input;
+  const {
+    idPOS,
+    idClient = null,
+    paidAmount,
+    items,
+    pricingMode = "retail",
+  } = input;
 
   if (!idPOS || !idPOS.trim()) {
     throw new Error("Aucun point de vente sélectionné (idPOS manquant).");
@@ -136,6 +144,18 @@ export async function createSaleService(
   });
 
   const totalAmount = calculateSaleTotal(linesWithSubTotal);
+
+  const clientId = idClient && idClient.trim() ? idClient.trim() : null;
+  const rawPaid =
+    paidAmount !== undefined && paidAmount !== null
+      ? Math.max(0, Number(paidAmount) || 0)
+      : totalAmount;
+  const finalPaidAmount = clientId
+    ? Math.min(totalAmount, rawPaid)
+    : totalAmount;
+  const remainingAmount = clientId
+    ? Math.max(0, totalAmount - finalPaidAmount)
+    : 0;
 
   const result = await runTransaction(db, async (transaction) => {
     const stockUpdates: {
@@ -222,14 +242,14 @@ export async function createSaleService(
     const saleDocRef = doc(collection(db, SALES_COLLECTION));
     const saleId = saleDocRef.id;
 
-    const saleFirestoreDoc: CreateSaleInput & {
-      idSale: string;
-      pricingMode: SalePricingMode;
-      createdAt: ReturnType<typeof serverTimestamp>;
-    } = {
+    const saleFirestoreDoc: Record<string, any> = {
       idSale: saleId,
       idPOS,
+      idClient: clientId,
+      idWarehouse: null,
       totalAmount,
+      paidAmount: finalPaidAmount,
+      remainingAmount,
       pricingMode: normalizePricingMode(pricingMode),
       createdAt: serverTimestamp(),
     };
@@ -246,8 +266,11 @@ export async function createSaleService(
       sale: {
         idSale: saleId,
         idPOS,
+        idClient: clientId,
         totalAmount,
-      },
+        paidAmount: finalPaidAmount,
+        remainingAmount,
+      } as SaleData,
       items: createdItems,
       updatedStocks: stockUpdates.map((s) => ({
         idPOS: s.idPOS,
@@ -296,6 +319,9 @@ export async function getSalesByPOSService(idPOS: string): Promise<SaleData[]> {
     return {
       idSale: data.idSale || d.id,
       idPOS: data.idPOS,
+      idClient: data.idClient ?? null,
+      paidAmount: Number(data.paidAmount ?? data.totalAmount) || 0,
+      remainingAmount: Number(data.remainingAmount ?? 0) || 0,
       totalAmount: Number(data.totalAmount) || 0,
       createdAt: data.createdAt,
     };

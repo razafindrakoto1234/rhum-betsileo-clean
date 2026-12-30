@@ -39,6 +39,12 @@ export async function getSalesByPOSService(idPOS: string): Promise<SaleData[]> {
     return {
       idSale: data.idSale || docSnap.id,
       idPOS: data.idPOS || idPOS,
+      idClient: data.idClient ?? null,
+      idWarehouse: data.idWarehouse ?? null,
+      paidAmount: data.paidAmount != null ? Number(data.paidAmount) : undefined,
+      remainingAmount:
+        data.remainingAmount != null ? Number(data.remainingAmount) : undefined,
+      pricingMode: data.pricingMode ?? undefined,
       totalAmount: Number(data.totalAmount) || 0,
       createdAt: data.createdAt,
     };

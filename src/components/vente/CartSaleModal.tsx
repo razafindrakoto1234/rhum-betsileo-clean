@@ -1,12 +1,14 @@
-import React from "react";
+import React, { useMemo, useState } from "react";
 import {
   View,
   Text,
   TouchableOpacity,
   Modal,
   ScrollView,
+  TextInput,
   ActivityIndicator,
   StyleSheet,
+  Alert,
 } from "react-native";
 import {
   X,
@@ -15,8 +17,16 @@ import {
   Trash2,
   CheckCircle2,
   ShoppingCart,
+  User,
+  UserPlus,
+  ChevronDown,
+  Search,
+  UserX,
 } from "lucide-react-native";
 import { SaleUnitType } from "../../service/saleItem/saleItemService";
+import { ClientData } from "../../types/client";
+import { createClientService } from "../../service/client/createClientService";
+import CreateClientModal from "../clients/CreateClientModal";
 
 // Représente une ligne présente dans le panier avant validation de la vente
 export interface CartSaleLine {
@@ -39,23 +49,111 @@ interface CartSaleModalProps {
   items: CartSaleLine[];
   totalAmount: number;
   submitting: boolean;
+  clients: ClientData[];
+  loadingClients?: boolean;
+  selectedClient: ClientData | null;
+  paidAmountText: string;
+  onSelectClient: (client: ClientData | null) => void;
+  onClientCreated?: (client: ClientData) => void;
+  onChangePaidAmountText: (value: string) => void;
   onClose: () => void;
   onChangeQuantity: (key: string, delta: number) => void;
   onRemoveItem: (key: string) => void;
   onValidateSale: () => void;
 }
 
-// Modale du panier : liste les articles, sous-totaux, total général et bouton de validation
+// Modale du panier : sélecteur client optionnel (+ ajout rapide), total, payé, dette et validation
 export default function CartSaleModal({
   visible,
   items,
   totalAmount,
   submitting,
+  clients,
+  loadingClients = false,
+  selectedClient,
+  paidAmountText,
+  onSelectClient,
+  onClientCreated,
+  onChangePaidAmountText,
   onClose,
   onChangeQuantity,
   onRemoveItem,
   onValidateSale,
 }: CartSaleModalProps) {
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+
+  const [createClientOpen, setCreateClientOpen] = useState(false);
+
+  // Mini-formulaire d'ajout rapide de client
+  const [addClientOpen, setAddClientOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newPhone, setNewPhone] = useState("");
+  const [newEmail, setNewEmail] = useState("");
+  const [newAddress, setNewAddress] = useState("");
+  const [creatingClient, setCreatingClient] = useState(false);
+
+  const filteredClients = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return clients;
+    return clients.filter((c) => {
+      const nameMatch = (c.name || "").toLowerCase().includes(q);
+      const phoneMatch = (c.phone || "").toLowerCase().includes(q);
+      const addressMatch = (c.address || "").toLowerCase().includes(q);
+      return nameMatch || phoneMatch || addressMatch;
+    });
+  }, [clients, searchQuery]);
+
+  const parsedPaid = useMemo(() => {
+    const cleaned = String(paidAmountText ?? "").replace(/[^\d]/g, "");
+    if (!cleaned) return 0;
+    const num = Number(cleaned);
+    return Number.isFinite(num) ? num : 0;
+  }, [paidAmountText]);
+
+  const hasPaidInput =
+    String(paidAmountText ?? "").replace(/[^\d]/g, "").length > 0;
+  const effectivePaid = selectedClient
+    ? hasPaidInput
+      ? Math.min(totalAmount, Math.max(0, parsedPaid))
+      : totalAmount
+    : totalAmount;
+  const remainingDebt = selectedClient
+    ? Math.max(0, totalAmount - effectivePaid)
+    : 0;
+
+  const handleCreateClient = async () => {
+    const trimmedName = newName.trim();
+    if (!trimmedName) {
+      Alert.alert("Champ requis", "Veuillez saisir le nom du client.");
+      return;
+    }
+
+    try {
+      setCreatingClient(true);
+      const created = await createClientService({
+        name: trimmedName,
+        phone: newPhone.trim(),
+        email: newEmail.trim(),
+        address: newAddress.trim(),
+      });
+
+      onClientCreated?.(created);
+      onSelectClient(created);
+      setPickerOpen(false);
+      setAddClientOpen(false);
+      setNewName("");
+      setNewPhone("");
+      setNewEmail("");
+      setNewAddress("");
+      Alert.alert("Succès", "Client ajouté et sélectionné.");
+    } catch (err: any) {
+      Alert.alert("Erreur", err?.message || "Impossible d'ajouter le client.");
+    } finally {
+      setCreatingClient(false);
+    }
+  };
+
   return (
     <Modal
       visible={visible}
@@ -67,7 +165,10 @@ export default function CartSaleModal({
         <View style={styles.card}>
           <View style={styles.header}>
             <Text style={styles.title}>Panier de vente</Text>
-            <TouchableOpacity onPress={onClose} disabled={submitting}>
+            <TouchableOpacity
+              onPress={onClose}
+              disabled={submitting || creatingClient}
+            >
               <X size={22} color="#334155" />
             </TouchableOpacity>
           </View>
@@ -79,6 +180,247 @@ export default function CartSaleModal({
             </View>
           ) : (
             <>
+              {/* Sélection optionnelle du client + bouton d'ajout rapide */}
+              <View style={styles.clientSection}>
+                <View style={styles.clientLabelRow}>
+                  <Text style={styles.sectionLabel}>Client (optionnel)</Text>
+                  <View style={styles.clientHeaderActions}>
+                    {selectedClient ? (
+                      <TouchableOpacity
+                        onPress={() => {
+                          onSelectClient(null);
+                          onChangePaidAmountText("");
+                          setPickerOpen(false);
+                        }}
+                        disabled={submitting || creatingClient}
+                      >
+                        <Text style={styles.clearLink}>Retirer</Text>
+                      </TouchableOpacity>
+                    ) : null}
+
+                    <TouchableOpacity
+                      style={styles.addClientBtn}
+                      onPress={() => setCreateClientOpen(true)}
+                      disabled={submitting || creatingClient}
+                      activeOpacity={0.85}
+                    >
+                      <Plus size={14} color="#1d4ed8" strokeWidth={2.6} />
+                      <Text style={styles.addClientText}>Client</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+
+                {addClientOpen ? (
+                  <View style={styles.addClientBox}>
+                    <View style={styles.addClientHeader}>
+                      <View style={styles.addClientTitleRow}>
+                        <UserPlus size={15} color="#1d4ed8" />
+                        <Text style={styles.addClientTitle}>
+                          Nouveau client
+                        </Text>
+                      </View>
+                      <TouchableOpacity
+                        onPress={() => setAddClientOpen(false)}
+                        disabled={creatingClient}
+                      >
+                        <X size={16} color="#64748b" />
+                      </TouchableOpacity>
+                    </View>
+
+                    <TextInput
+                      value={newName}
+                      onChangeText={setNewName}
+                      placeholder="Nom complet *"
+                      placeholderTextColor="#94a3b8"
+                      editable={!creatingClient}
+                      style={styles.formInput}
+                    />
+                    <TextInput
+                      value={newPhone}
+                      onChangeText={setNewPhone}
+                      placeholder="Téléphone"
+                      placeholderTextColor="#94a3b8"
+                      keyboardType="phone-pad"
+                      editable={!creatingClient}
+                      style={styles.formInput}
+                    />
+                    <TextInput
+                      value={newEmail}
+                      onChangeText={setNewEmail}
+                      placeholder="Email"
+                      placeholderTextColor="#94a3b8"
+                      keyboardType="email-address"
+                      autoCapitalize="none"
+                      editable={!creatingClient}
+                      style={styles.formInput}
+                    />
+                    <TextInput
+                      value={newAddress}
+                      onChangeText={setNewAddress}
+                      placeholder="Adresse"
+                      placeholderTextColor="#94a3b8"
+                      editable={!creatingClient}
+                      style={styles.formInput}
+                    />
+
+                    <TouchableOpacity
+                      style={[
+                        styles.saveClientBtn,
+                        creatingClient && styles.disabled,
+                      ]}
+                      onPress={handleCreateClient}
+                      disabled={creatingClient}
+                    >
+                      {creatingClient ? (
+                        <ActivityIndicator size="small" color="#ffffff" />
+                      ) : (
+                        <Text style={styles.saveClientText}>
+                          Enregistrer le client
+                        </Text>
+                      )}
+                    </TouchableOpacity>
+                  </View>
+                ) : null}
+
+                <TouchableOpacity
+                  style={styles.clientSelector}
+                  onPress={() => {
+                    setAddClientOpen(false);
+                    setPickerOpen((prev) => !prev);
+                  }}
+                  disabled={submitting || loadingClients || creatingClient}
+                >
+                  <View style={styles.clientSelectorLeft}>
+                    {selectedClient ? (
+                      <User size={16} color="#1d4ed8" />
+                    ) : (
+                      <UserX size={16} color="#64748b" />
+                    )}
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.clientSelectorText} numberOfLines={1}>
+                        {loadingClients
+                          ? "Chargement des clients..."
+                          : selectedClient
+                            ? selectedClient.name
+                            : "Aucun client (vente directe)"}
+                      </Text>
+                      {selectedClient?.phone ? (
+                        <Text style={styles.clientSubText}>
+                          {selectedClient.phone}
+                        </Text>
+                      ) : null}
+                    </View>
+                  </View>
+                  <ChevronDown size={18} color="#475569" />
+                </TouchableOpacity>
+
+                {pickerOpen ? (
+                  <View style={styles.pickerBox}>
+                    <View style={styles.searchRow}>
+                      <Search size={14} color="#64748b" />
+                      <TextInput
+                        value={searchQuery}
+                        onChangeText={setSearchQuery}
+                        placeholder="Rechercher un client..."
+                        placeholderTextColor="#94a3b8"
+                        style={styles.searchInput}
+                      />
+                    </View>
+
+                    <ScrollView
+                      style={styles.pickerList}
+                      nestedScrollEnabled
+                      keyboardShouldPersistTaps="handled"
+                    >
+                      <TouchableOpacity
+                        style={[
+                          styles.pickerItem,
+                          !selectedClient && styles.pickerItemActive,
+                        ]}
+                        onPress={() => {
+                          onSelectClient(null);
+                          onChangePaidAmountText("");
+                          setPickerOpen(false);
+                        }}
+                      >
+                        <Text style={styles.pickerItemName}>
+                          Aucun client (null)
+                        </Text>
+                        <Text style={styles.pickerItemMeta}>Sans dette</Text>
+                      </TouchableOpacity>
+
+                      {filteredClients.map((client) => {
+                        const isSelected =
+                          selectedClient?.idClient === client.idClient;
+                        return (
+                          <TouchableOpacity
+                            key={client.idClient}
+                            style={[
+                              styles.pickerItem,
+                              isSelected && styles.pickerItemActive,
+                            ]}
+                            onPress={() => {
+                              onSelectClient(client);
+                              setPickerOpen(false);
+                            }}
+                          >
+                            <Text style={styles.pickerItemName}>
+                              {client.name}
+                            </Text>
+                            {client.phone ? (
+                              <Text style={styles.pickerItemMeta}>
+                                {client.phone}
+                              </Text>
+                            ) : null}
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </ScrollView>
+                  </View>
+                ) : null}
+
+                {/* Montant payé & reste si un client est sélectionné */}
+                {selectedClient ? (
+                  <View style={styles.debtRow}>
+                    <View style={{ flex: 1 }}>
+                      <View style={styles.paidHeaderRow}>
+                        <Text style={styles.miniLabel}>Montant payé (Ar)</Text>
+                        <TouchableOpacity
+                          onPress={() =>
+                            onChangePaidAmountText(String(totalAmount))
+                          }
+                          disabled={submitting}
+                        >
+                          <Text style={styles.fillFullLink}>Tout payer</Text>
+                        </TouchableOpacity>
+                      </View>
+                      <TextInput
+                        value={String(paidAmountText ?? "")}
+                        onChangeText={(txt) =>
+                          onChangePaidAmountText(txt.replace(/[^\d]/g, ""))
+                        }
+                        keyboardType="numeric"
+                        placeholder={String(totalAmount)}
+                        placeholderTextColor="#94a3b8"
+                        editable={!submitting}
+                        style={styles.paidInput}
+                      />
+                    </View>
+                    <View style={styles.debtSummary}>
+                      <Text style={styles.miniLabel}>Reste / Dette</Text>
+                      <Text
+                        style={[
+                          styles.debtValue,
+                          remainingDebt > 0 ? styles.debtDanger : styles.debtOk,
+                        ]}
+                      >
+                        Ar {remainingDebt.toLocaleString("fr-FR")}
+                      </Text>
+                    </View>
+                  </View>
+                ) : null}
+              </View>
+
               {/* Liste des produits ajoutés au panier */}
               <ScrollView style={styles.scroll}>
                 {items.map((item) => (
@@ -129,14 +471,37 @@ export default function CartSaleModal({
                 ))}
               </ScrollView>
 
-              {/* Montant total et validation finale de la vente */}
+              {/* Récapitulatif prix total, prix payé, dette et validation */}
               <View style={styles.footer}>
-                <View style={styles.totalRow}>
-                  <Text style={styles.totalLabel}>Total</Text>
+                <View style={styles.summaryRow}>
+                  <Text style={styles.summaryLabel}>Prix total</Text>
                   <Text style={styles.totalValue}>
                     Ar {totalAmount.toLocaleString("fr-FR")}
                   </Text>
                 </View>
+
+                <View style={styles.summaryRow}>
+                  <Text style={styles.summaryLabel}>Prix payé</Text>
+                  <Text style={styles.paidValue}>
+                    Ar {effectivePaid.toLocaleString("fr-FR")}
+                  </Text>
+                </View>
+
+                {selectedClient ? (
+                  <View style={styles.summaryRow}>
+                    <Text style={styles.summaryLabel}>
+                      Reste à payer (dette)
+                    </Text>
+                    <Text
+                      style={[
+                        styles.remainingValue,
+                        remainingDebt > 0 ? styles.debtDanger : styles.debtOk,
+                      ]}
+                    >
+                      Ar {remainingDebt.toLocaleString("fr-FR")}
+                    </Text>
+                  </View>
+                ) : null}
 
                 <TouchableOpacity
                   style={[styles.validateBtn, submitting && styles.disabled]}
@@ -157,6 +522,15 @@ export default function CartSaleModal({
           )}
         </View>
       </View>
+
+      <CreateClientModal
+        visible={createClientOpen}
+        onClose={() => setCreateClientOpen(false)}
+        onCreated={(created) => {
+          onClientCreated?.(created);
+          onSelectClient(created);
+        }}
+      />
     </Modal>
   );
 }
@@ -172,7 +546,7 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     padding: 18,
-    maxHeight: "84%",
+    maxHeight: "88%",
     gap: 12,
   },
   header: {
@@ -194,8 +568,217 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: "#64748b",
   },
+  clientSection: {
+    backgroundColor: "#f8fafc",
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "#e2e8f0",
+    padding: 10,
+    gap: 8,
+  },
+  clientLabelRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  clientHeaderActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  sectionLabel: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: "#475569",
+    textTransform: "uppercase",
+    letterSpacing: 0.4,
+  },
+  clearLink: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: "#dc2626",
+  },
+  addClientBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    backgroundColor: "#dbeafe",
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  addClientText: {
+    fontSize: 11,
+    fontWeight: "800",
+    color: "#1d4ed8",
+  },
+  addClientBox: {
+    backgroundColor: "#ffffff",
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: "#bfdbfe",
+    padding: 10,
+    gap: 8,
+  },
+  addClientHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  addClientTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  addClientTitle: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: "#0f172a",
+  },
+  formInput: {
+    backgroundColor: "#f8fafc",
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#cbd5e1",
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 12,
+    color: "#0f172a",
+  },
+  saveClientBtn: {
+    backgroundColor: "#1d4ed8",
+    borderRadius: 10,
+    paddingVertical: 9,
+    alignItems: "center",
+  },
+  saveClientText: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: "#ffffff",
+  },
+  clientSelector: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    backgroundColor: "#ffffff",
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: "#cbd5e1",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  clientSelectorLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flex: 1,
+  },
+  clientSelectorText: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: "#0f172a",
+  },
+  clientSubText: {
+    fontSize: 11,
+    color: "#64748b",
+    marginTop: 1,
+  },
+  pickerBox: {
+    backgroundColor: "#ffffff",
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: "#cbd5e1",
+    overflow: "hidden",
+  },
+  searchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: "#e2e8f0",
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 12,
+    color: "#0f172a",
+    paddingVertical: 0,
+  },
+  pickerList: {
+    maxHeight: 150,
+  },
+  pickerItem: {
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderBottomWidth: 1,
+    borderBottomColor: "#f1f5f9",
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  pickerItemActive: {
+    backgroundColor: "#eff6ff",
+  },
+  pickerItemName: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#0f172a",
+  },
+  pickerItemMeta: {
+    fontSize: 11,
+    color: "#64748b",
+  },
+  debtRow: {
+    flexDirection: "row",
+    gap: 10,
+    alignItems: "flex-end",
+  },
+  paidHeaderRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: 4,
+  },
+  fillFullLink: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: "#1d4ed8",
+  },
+  miniLabel: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: "#475569",
+  },
+  paidInput: {
+    backgroundColor: "#ffffff",
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#cbd5e1",
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 13,
+    fontWeight: "700",
+    color: "#0f172a",
+  },
+  debtSummary: {
+    minWidth: 115,
+    alignItems: "flex-end",
+  },
+  debtValue: {
+    fontSize: 13,
+    fontWeight: "800",
+    paddingVertical: 8,
+  },
+  debtDanger: {
+    color: "#dc2626",
+  },
+  debtOk: {
+    color: "#15803d",
+  },
   scroll: {
-    maxHeight: 340,
+    maxHeight: 240,
   },
   lineCard: {
     backgroundColor: "#f8fafc",
@@ -258,24 +841,34 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: "#e2e8f0",
     paddingTop: 12,
-    gap: 12,
+    gap: 8,
   },
-  totalRow: {
+  summaryRow: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
   },
-  totalLabel: {
-    fontSize: 14,
-    fontWeight: "700",
-    color: "#334155",
+  summaryLabel: {
+    fontSize: 13,
+    fontWeight: "600",
+    color: "#475569",
   },
   totalValue: {
-    fontSize: 18,
+    fontSize: 17,
     fontWeight: "800",
     color: "#1d4ed8",
   },
+  paidValue: {
+    fontSize: 14,
+    fontWeight: "800",
+    color: "#0f172a",
+  },
+  remainingValue: {
+    fontSize: 14,
+    fontWeight: "800",
+  },
   validateBtn: {
+    marginTop: 4,
     backgroundColor: "#1d4ed8",
     borderRadius: 14,
     paddingVertical: 13,
